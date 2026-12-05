@@ -59,7 +59,7 @@ python3 ingest.py --csv ../assessment/data/enrolments.csv --db work/courses.db
 python3 ingest.py --csv ../assessment/data/enrolments.csv --db work/courses.db
 ```
 
-The first run accepts 32 rows and sets aside 2. The second skips all 34. SQLite's integrity check returned `ok`. Don’t upload the working database to GitHub. It contains a copy of the original CSV rows, including learner names and IDs.
+The first run accepts 32 rows and sets aside 2. The second skips all 34. SQLite's integrity check returned `ok`.
 
 ## 2. Database design
 
