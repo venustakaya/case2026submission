@@ -2,15 +2,17 @@
 
 **Venus Ta Kai Yan**
 
-At SBS Transit, I worked on a data platform that used AWS Glue, Lake Formation and DataZone, and helped move datasets from Hudi to Iceberg. A lesson I bring to this assessment is that a job can run successfully and still produce data people shouldn't use. Here I chose Python and SQLite for the small sample. For production, I'd keep the same principles: preserve what arrived, explain what didn't pass validation, and measure the bottleneck before adding compute.
+At SBS Transit, I helped move datasets from Hudi to Iceberg and worked with AWS Glue, Lake Formation and DataZone. One thing I learned: a job can finish without errors and still produce data people shouldn't use.
 
-**Verified on the supplied files:** 34 rows read, 32 accepted, 2 quarantined. Rerunning the same file added no duplicates. The prerequisite report found 5 missing requirements across 4 enrolments.
+For this sample, I chose Python and SQLite. That gave me a simple way to show what went in, what was rejected and why.
+
+**Sample results:** 32 of 34 rows passed validation. Two were set aside. A rerun added no duplicates, and the SQL report found 5 missing prerequisites across 4 enrolments.
 
 [1. Ingestion](#1-data-ingestion) · [2. Database design](#2-database-design) · [3. Prerequisite reporting](#3-prerequisite-reporting) · [4. Inference at scale](#4-inference-at-scale)
 
 ## 1. Data ingestion
 
-**Keep valid records. Set aside questionable ones with a reason.** The [Python script](ingest.py) checks the CSV layout, participant fields, course IDs, dates and money. It converts five date formats to `YYYY-MM-DD` so dates can be compared consistently. The supplied database calls the destination table `enrollments`.
+The [Python script](ingest.py) reads the CSV, checks each row and writes valid enrolments to SQLite. It puts dates in `YYYY-MM-DD` format so the SQL can compare them.
 
 ```mermaid
 flowchart TD
@@ -26,18 +28,18 @@ flowchart TD
 
 ### What I found in the source
 
-The 34 source rows cover **9 participant IDs and 5 courses**. Two participant IDs appear under different names, and one participant–course pair occurs more than once.
+The 34 rows cover **9 participant IDs and 5 courses**. These are the findings that shaped my approach:
 
 | Finding | Why it matters and what I did |
 |---|---|
-| The same participant ID appears as **Fiona W** and **Fiona Wong** in the supplied sample. | Counting names would split one learner into two. I kept both enrolment rows as submitted and flagged the name variation. I would ask the source owner which name is canonical rather than infer it from the longer spelling. |
-| The source uses five date formats. Two values stand out: `2023-02-29` and `1900-06-10`. | The first is impossible because 2023 was not a leap year. The second is a valid date, but falls outside the configurable 2000–2100 sample window. I quarantined them for different reasons rather than shifting the dates or guessing a year. |
-| The source repeats a participant–course pair. | A repeated pair may represent a valid second registration. I check the **enrolment ID** for replays instead of deduplicating by participant and course. |
+| **Fiona W** and **Fiona Wong** share a participant ID. | Counting names would count Fiona twice. Two IDs had name variations. I'd ask the source owner which spelling to use. |
+| The file uses five date formats. | `2023-02-29` doesn't exist. `1900-06-10` exists but is outside my sample window of 2000–2100. I set those rows aside for different reasons rather than guessing the intended dates. |
+| One learner appears twice for the same course. | That may be a valid repeat registration. I check the enrolment ID for duplicates, not the learner and course pair. |
 | The brief says `enrolments`, while the supplied SQLite table is `enrollments`. | I use the actual table name in the script and the report. |
 
-On the platform work I've done, being able to rerun a file without duplicating records was as important as getting the initial load to work. Here, a file fingerprint plus source row number handles exact replays. An identical enrolment already present from another file is logged as a duplicate; an existing enrolment ID with different values is quarantined. A legitimate correction needs a separate, traceable reprocessing path.
+On the data platform, reruns had to be as safe as the first load. Here, I record a file fingerprint and row number so the script can skip rows it has already processed. If another file repeats an existing enrolment ID, the script logs an exact copy as a duplicate and sets conflicting values aside for review.
 
-I also reconcile money, not just row counts. Amounts must be non-negative and valid to the cent. Subsidy plus credits cannot exceed the course fee, but can be lower if co-payment is allowed. The supplied database uses floating-point columns; I'd use fixed-precision decimals or integer cents in production.
+I check the money as well as the row counts. Subsidy plus credits can't exceed the course fee. They can add up to less if the learner pays the difference. SQLite uses floating-point columns in the supplied database; in production, I'd store amounts as exact decimals or integer cents.
 
 | Reconciliation | Source | Accepted | Quarantined |
 |---|---:|---:|---:|
@@ -57,11 +59,11 @@ python3 ingest.py --csv ../assessment/data/enrolments.csv --db work/courses.db
 python3 ingest.py --csv ../assessment/data/enrolments.csv --db work/courses.db
 ```
 
-The first run accepts 32 rows and quarantines 2. The second skips all 34 previously processed rows, and the database integrity check returned `ok`. Keep the working database private: its audit table retains source rows so the owner can investigate problems.
+The first run accepts 32 rows and sets aside 2. The second skips all 34. SQLite's integrity check returned `ok`. Keep the working database private because its audit table contains source rows.
 
 ## 2. Database design
 
-**One enrolment is one registration, not one person–course pair.** A participant can register for the same course more than once. Each registration can have a different date, fee and subsidy, so combining those rows would lose part of the record.
+**One row per registration.** The same person can take a course twice, on different dates or with different fees. The model needs to keep both registrations.
 
 ```mermaid
 flowchart TD
@@ -74,9 +76,9 @@ flowchart TD
 
 | Layer | What I'd do |
 |---|---|
-| **Bronze** | Keep the original file in S3, with the submitting centre, received time and checksum. Keep received time separate from course date so a late submission can still be traced and replayed. |
-| **Silver** | Use Glue to standardise dates and money, check unique keys and course references, and reconcile row counts and funding totals. Keep accepted records in Iceberg at production scale. Quarantine bad rows with reasons rather than silently dropping them. |
-| **Gold** | Build a fact table with one row per registration, joined to participant, course, centre and date dimensions. Publish monthly funding and participation summaries where they help real queries. Use columnar storage, sensible date partitioning and file compaction; benchmark Athena queries before adding more aggregates. |
+| **Bronze** | Keep the original file in S3. Record who sent it, when it arrived and its checksum. The arrival date is separate from the course date. |
+| **Silver** | Use Glue to standardise dates and money. Check IDs, course references and totals before saving clean records in Iceberg. Keep rejected rows and their reasons. |
+| **Gold** | Build a reporting table with one row per registration. Link it to learner, course, centre and date details. Add summaries, such as monthly credit use, when they help answer real queries. |
 
 ### ER diagram: participants, enrolments and courses
 
@@ -111,11 +113,11 @@ erDiagram
     }
 ```
 
-Each enrolment links **one participant** to **one course**. That makes enrolment the link in the many-to-many relationship between people and courses. If centres can issue the same enrolment ID, use `(cet_centre_id, enrollment_id)` to distinguish their records. Confirm whether participant IDs are shared across centres before linking learners.
+Each enrolment connects one learner to one course. I wouldn't assume two centres use the same ID system. If enrolment IDs are only unique within a centre, I'd use the centre ID and enrolment ID together. I'd check the same thing for participant IDs before linking learners across centres.
 
 ### ER diagram: course prerequisites
 
-Both foreign keys point back to the **same** course table: one identifies the course being taken, the other the course it requires. For example, a rule that Course C requires Course B is one row in `COURSE_PREREQUISITE`.
+The two course IDs have different jobs: one identifies the course the learner wants to take; the other identifies the course they need first. If Course C requires B, that's one row in the table below.
 
 ```mermaid
 erDiagram
@@ -133,13 +135,15 @@ erDiagram
     }
 ```
 
-I'd validate missing references, self-links and cycles, and disallow overlapping effective periods for the same pair. Dated rules let old registrations be judged against the requirements in force at the time. I've worked with Type 2 history on data pipelines before, and I wouldn't apply it to everything: a real change to eligibility can alter historical reporting, whereas a spelling correction normally shouldn't create a new business event.
+I'd reject rules that refer to missing courses, point to themselves or create a loop. I'd also date each rule and prevent versions for the same pair from overlapping. That way, an old registration is checked against the rule that applied then.
 
-My experience with Glue data-quality checks and governance also shapes the Gold layer: before publishing, I'd reconcile the totals back to Silver, restrict learner-level fields through Lake Formation, and use DataZone to help users find approved datasets. After working on the Hudi-to-Iceberg migration, I'd still benchmark actual Athena queries and check file sizes before deciding what to partition or pre-aggregate.
+I've used Type 2 history before. I'd keep a new version when eligibility changes, but not for a spelling correction. Only one of those changes what was true at the time.
+
+At SBS Transit, we used quality checks to decide what was ready to share. Here, I'd match Gold totals back to Silver before publishing, restrict learner details with Lake Formation, and make approved datasets discoverable in DataZone. I'd use real Athena queries to decide where partitioning, compaction or summaries would help.
 
 ## 3. Prerequisite reporting
 
-**For every required course, look for an earlier enrolment by the same learner.** The [SQL query](prerequisites.sql) expands the course's prerequisite list, then uses `NOT EXISTS` to report each required course with no qualifying match. The history index helps SQLite look up a participant, course and date together.
+The [SQL query](prerequisites.sql) checks each required course separately. `NOT EXISTS` means: show this requirement if we can't find an earlier enrolment for the same learner. An index on learner, course and date helps SQLite find that history.
 
 ```mermaid
 flowchart TD
@@ -149,9 +153,9 @@ flowchart TD
     C -->|No| E["Report one missing prerequisite"]
 ```
 
-For example, if Course C requires A and B, and the learner only took A earlier, the report returns one row for missing B. If both are missing, it returns two rows for the same enrolment.
+If Course C requires A and B, and the learner has an earlier enrolment for A only, the report lists B. If neither exists, it lists both.
 
-The sample has course dates, but not registration timestamps or completion status. **An earlier course date is a proxy, not proof of completion.** Same-day records do not count. In production, I'd compare actual completions with the requirements in force when the learner registered.
+**An earlier course date doesn't prove completion.** It's the best signal in this sample, which has no registration timestamps or completion status. Same-day records don't count. In production, I'd check actual completions against the rules in effect at registration.
 
 **Result:** 5 missing prerequisites across 4 enrolments and 4 participants. The other 28 accepted enrolments had no missing direct requirement under the sample rule.
 
@@ -172,15 +176,15 @@ PY
 
 ## 4. Inference at scale
 
-**Measure where time goes first. Then decide whether to improve the endpoint or move the backfill to batch inference.** Processing 200 million descriptions in 60 continuous days works out to **about 39 records per second**. A 24-hour target would need **about 2,315 per second end to end**. That is a planning target, not a measured benchmark.
+**First, find out where the time goes.** At 200 million descriptions in 60 days, the current rate is about **39 records per second**. Finishing in 24 hours would take about **2,315 per second** across the whole pipeline. That's a target for comparison, not a measured result.
 
 | What the measurements show | What I'd try |
 |---|---|
-| The endpoint is mostly idle and the script submits one request at a time. | Reuse connections, send multiple descriptions per request if the model supports it, and increase concurrency gradually. Set a cap so workers don't overwhelm the endpoint. |
-| Model latency rises as CPU or GPU utilisation approaches its limit. | Benchmark batch size, instance types and replica count. Check prediction quality before changing the model or its numerical precision. |
-| Responses arrive quickly, but results take time to reach storage. | Write outputs in batches and measure storage and partition throughput separately. |
+| The endpoint is idle while the script sends one request at a time. | Reuse connections, test sending several descriptions per request, and raise concurrency gradually. |
+| The model slows down as CPU or GPU usage nears capacity. | Compare batch sizes, instance types and replica counts. Check model quality before changing how it runs. |
+| Responses are fast but results take a long time to save. | Write in batches and measure how quickly storage can keep up. |
 
-My experience investigating AWS Glue resource usage taught me to separate time spent doing work from time spent waiting. Here I'd time reads, serialisation, requests, retries and writes on a sample with different description lengths. Then I'd compare those timings with endpoint metrics such as `ModelLatency`, `OverheadLatency`, errors and utilisation. That lets me distinguish a slow caller from a saturated model instead of assuming either is the cause.
+When I investigated AWS Glue usage, I learned to separate time spent working from time spent waiting. I'd do the same here: time reading, preparing requests, waiting for responses, retrying and writing results. I'd compare those timings with `ModelLatency`, `OverheadLatency` and endpoint utilisation, using both short and long descriptions.
 
 ```mermaid
 flowchart TD
@@ -194,6 +198,6 @@ flowchart TD
     G --> H
 ```
 
-For the offline backfill, I'd pilot [SageMaker Batch Transform](https://docs.aws.amazon.com/sagemaker/latest/dg/batch-transform.html). I'd benchmark total elapsed time and cost per million successful predictions, including staging and publishing. Keep the real-time endpoint for requests that need an immediate answer. I would start with a small benchmark: compare a tuned endpoint with Batch Transform on the same input and model version, then increase capacity only where it improves end-to-end throughput without raising cost or errors beyond the agreed limits.
+For the first full run, I'd test [SageMaker Batch Transform](https://docs.aws.amazon.com/sagemaker/latest/dg/batch-transform.html) against a tuned endpoint using the same inputs and model version. I'd compare elapsed time and cost per million successful predictions, including reading and saving the data. I'd keep the real-time endpoint for requests that need an immediate answer.
 
-For later runs, re-score only new, changed or failed inputs. Reuse a prediction only when the model is deterministic and all relevant inputs match, including the model and preprocessing versions. Checkpoint by shard so a single failure doesn't restart the full backfill. Before publishing, reconcile how many descriptions were expected, scored, reused or failed.
+Later, I'd score only new, changed or failed inputs. I'd reuse predictions only if the model is deterministic and the input, model version and preprocessing all match. I'd track progress by file so one failure doesn't restart the whole run. Before publishing, I'd check that every expected input was scored, reused or accounted for as a failure.
