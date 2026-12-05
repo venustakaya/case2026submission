@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+work/
+data/
+*.db
+*.db-*
+*.sqlite*
+*.csv
